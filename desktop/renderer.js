@@ -95,11 +95,11 @@ function chatOnly(model) {
 // 写入目标的三种文案（名词 / 按钮 / 路径）集中在这里，
 // 免得界面上一处说 WorkBuddy、另一处还在说旧目标。
 function targetName(value = state.target) {
-  return value === 'dsh' ? 'DSH' : 'WorkBuddy';
+  return value === 'dsh' ? 'DSH' : value === 'hermes' ? 'Hermes' : 'WorkBuddy';
 }
 
 function writeLabel() {
-  return state.target === 'dsh' ? '写入 DSH' : '导入 WorkBuddy';
+  return state.target === 'dsh' ? '写入 DSH' : state.target === 'hermes' ? '写入 Hermes' : '导入 WorkBuddy';
 }
 
 function targetPath() {
@@ -107,6 +107,11 @@ function targetPath() {
     const profiles = state.dsh?.profiles || [];
     if (!profiles.length) return '未检测到 DSH profile；请先启动一次 DeepSeek Harness';
     return `${state.dsh.home}/profiles/{${profiles.join(', ')}}/cordis.patch.yml`;
+  }
+  if (state.target === 'hermes') {
+    const info = state.hermes;
+    if (!info?.present) return `未检测到 Hermes 配置（${info?.configFile || 'config.yaml'}）；请先运行一次 Hermes`;
+    return info.configFile;
   }
   return state.modelsFile || '尚未定位配置文件，导入时查找或选择';
 }
@@ -312,7 +317,7 @@ function renderAction(id, title, busyTitle, active) {
 
 function syncText() {
   if (state.configSearch?.running) return 'OpenCode 正在只读查找 WorkBuddy 配置…';
-  if (state.configSearch?.candidates?.length > 1 && !state.modelsFile && state.target !== 'dsh') return '已找到配置文件，点击导入 WorkBuddy 使用最近访问的一份。';
+  if (state.configSearch?.candidates?.length > 1 && !state.modelsFile && state.target === 'workbuddy') return '已找到配置文件，点击导入 WorkBuddy 使用最近访问的一份。';
   if (state.sync?.error) return state.sync.error;
   if (state.sync?.time) return `已写入 ${state.sync.count ?? 0} 个模型到 ${targetName(state.sync.target)} · 再次检测后需点击${writeLabel()} 更新`;
   return `首次读取和检测完成后自动写入${targetName()}`;
@@ -323,7 +328,7 @@ function render() {
   for (const id of ['refresh', 'probe', 'import']) $(id).disabled = busy;
   for (const button of document.querySelectorAll('[data-target-choice]')) {
     button.disabled = busy;
-    button.setAttribute('aria-pressed', String(button.dataset.targetChoice === (state.target === 'dsh' ? 'dsh' : 'workbuddy')));
+    button.setAttribute('aria-pressed', String(button.dataset.targetChoice === (state.target || 'workbuddy')));
   }
   $('restart').hidden = state.phase !== 'error';
   $('restart').disabled = operationBusy();
@@ -331,7 +336,7 @@ function render() {
   $('proxy').checked = state.useSystemProxy === true;
   renderAction('refresh', '读取免费模型', '正在读取…', pendingAction === 'refresh' || state.actionBusy === 'refresh');
   renderAction('probe', '检测全部', '正在检测…', pendingAction === 'probe' || state.actionBusy === 'probe' || state.probe?.running);
-  renderAction('import', writeLabel(), state.target === 'dsh' ? '正在写入…' : '正在导入…', pendingAction === 'import' || state.actionBusy === 'import');
+  renderAction('import', writeLabel(), state.target === 'workbuddy' ? '正在导入…' : '正在写入…', pendingAction === 'import' || state.actionBusy === 'import');
 
   setText('discovered', state.models?.length || 0);
   setText('available', state.availableModels?.length || 0);
@@ -340,7 +345,7 @@ function render() {
   setText('selected-count', `已选 ${chosen} 个可用模型`);
   const path = targetPath();
   setText('target-file', path);
-  $('target-file').title = state.target === 'dsh' ? path : state.modelsFile || '';
+  $('target-file').title = state.target === 'workbuddy' ? state.modelsFile || '' : path;
   setText('sync', syncText());
   $('sync').classList.toggle('error-text', !!state.sync?.error && syncText() === state.sync.error);
 
@@ -366,7 +371,7 @@ function canRun(name, value) {
   if (name === 'restart') return state.phase === 'error';
   if (name === 'system-proxy') return ['ready', 'error'].includes(state.phase);
   if (state.phase !== 'ready') return false;
-  if (name === 'target') return ['workbuddy', 'dsh'].includes(value) && value !== state.target;
+  if (name === 'target') return ['workbuddy', 'dsh', 'hermes'].includes(value) && value !== state.target;
   return name !== 'selection' || !!state.availableModels?.includes(value?.model);
 }
 

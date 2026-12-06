@@ -10,10 +10,14 @@ const { activityText } = require('./activity.cjs');
 // src/main.js 里，这样同一个核心既能被桌面端驱动，也能 `npm start` 单跑。
 app.setName('OC Ferry');
 app.setAppUserModelId('local.ruic.oc-ferry');
-let window, tray, service, timer, log, quitting = false, mayQuit = false, actionBusy = false;
+let window, tray, service, timer, log, quitting = false, mayQuit = false, actionBusy = false, restarting = false, sessionEnding = false, startingService = false;
+let shutdownState = 'idle', currentRequestId = null, lastSeq = 0, legacyFallbackSent = false, settled = false, shutdownResult = null, resultOk = false, exitInfo = null;
+let softTimer = null, hardTimer = null, ackTimer = null, shutdownPromise = null, killPromise = Promise.resolve(), shutdownInProgress = false;
 let state = { phase: 'starting', message: '正在启动隔离模型服务', models: [], modelResults: {} };
 let dataDir, lastMenu = '';
 const page = pathToFileURL(path.join(__dirname, 'index.html')).href;
+// Windows 自启通过 Run 项写入 --hidden（build/installer.nsh:6）；普通启动不带该参数。
+const startHidden = process.argv.includes('--hidden');
 
 function showWindow() {
   if (!window) {
@@ -27,7 +31,14 @@ function showWindow() {
     // 关闭只收进托盘，退出走托盘菜单或系统菜单。
     window.on('close', event => { if (!mayQuit) { event.preventDefault(); window.hide(); } });
     window.on('blur', () => window.webContents.send('dismiss-details'));
-    window.on('session-end', () => app.quit());
+    window.on('session-end', () => {
+      sessionEnding = true;
+      // 只发送非阻塞请求；发送通道异常也不能拦住 app.quit()。
+      try {
+        if (service && service.connected) service.send({ v: 1, type: 'shutdown.request', requestId: `session-end-${Date.now()}`, reason: 'session-end', attempt: 1, budgetMs: 2000, issuedAt: new Date().toISOString() }, () => {});
+      } catch {}
+      app.quit();
+    });
     window.loadFile(path.join(__dirname, 'index.html'));
   }
   window.show(); window.focus();
@@ -53,12 +64,13 @@ function publish() {
     { label: '打开控制面板', click: showWindow }, { type: 'separator' },
     { label: '重新扫描免费模型', enabled: !busy, click: () => trayAction('refresh') },
     { label: '检测全部模型', enabled: !busy, click: () => trayAction('probe') },
-    { label: state.target === 'dsh' ? '写入 DSH' : '导入 WorkBuddy', enabled: !busy, click: () => trayAction('import') },
+    { label: state.target === 'dsh' ? '写入 DSH' : state.target === 'hermes' ? '写入 Hermes' : '导入 WorkBuddy', enabled: !busy, click: () => trayAction('import') },
     { label: '写入目标', submenu: [
-      { label: 'WorkBuddy', type: 'radio', checked: state.target !== 'dsh', enabled: !busy, click: () => trayAction('target', 'workbuddy') },
+      { label: 'WorkBuddy', type: 'radio', checked: (state.target || 'workbuddy') === 'workbuddy', enabled: !busy, click: () => trayAction('target', 'workbuddy') },
       { label: 'DSH', type: 'radio', checked: state.target === 'dsh', enabled: !busy, click: () => trayAction('target', 'dsh') },
+      { label: 'Hermes', type: 'radio', checked: state.target === 'hermes', enabled: !busy, click: () => trayAction('target', 'hermes') },
     ] },
-    ...(process.platform === 'win32' && state.target !== 'dsh' ? [{ label: '自动查找 WorkBuddy 配置…', enabled: !busy, click: () => trayAction('find-config') }, { label: '选择 WorkBuddy 配置…', enabled: !busy, click: () => trayAction('choose-config') }] : []),
+    ...(process.platform === 'win32' && state.target === 'workbuddy' ? [{ label: '自动查找 WorkBuddy 配置…', enabled: !busy, click: () => trayAction('find-config') }, { label: '选择 WorkBuddy 配置…', enabled: !busy, click: () => trayAction('choose-config') }] : []),
     { label: '模型状态', submenu: (state.models || []).map(m => ({ label: `OC · ${m.name} · ${available.has(m.id) ? state.modelResults?.[m.id]?.chatOnly ? '可用 · 仅对话' : '可用' : '不可用'}`, enabled: false })) },
     { type: 'separator' }, { label: '退出 OC Ferry', click: () => app.quit() },
   ]));
@@ -76,8 +88,13 @@ async function action(name, value) {
   if (actionBusy) throw new Error('请等待当前操作完成');
   if (name === 'restart') {
     actionBusy = name; publish();
-    try { await stopService(); state = { phase: 'starting', message: '正在启动隔离模型服务', models: [], modelResults: {} }; await startService(); return {}; }
-    finally { actionBusy = false; publish(); }
+    try {
+      restarting = true;
+      await stopService({ reason: 'restart' });
+      state = { phase: 'starting', message: '正在启动隔离模型服务', models: [], modelResults: {} };
+      await startService();
+      return {};
+    } finally { restarting = false; actionBusy = false; publish(); }
   }
   if ((state.phase !== 'ready' && !(name === 'system-proxy' && state.phase === 'error')) || state.probe?.running) throw new Error('请等待服务启动和检测完成');
   if (name === 'system-proxy' && typeof value !== 'boolean') throw new Error('代理开关必须为布尔值');
@@ -85,7 +102,7 @@ async function action(name, value) {
   try {
     let modelsFile;
     // Windows 上先尝试自动查找配置：找到就转成 import，没找到再让用户手动选。
-    if (process.platform === 'win32' && state.target !== 'dsh' && (name === 'find-config' || (name === 'import' && (!state.modelsFile || !(await fs.stat(state.modelsFile).catch(() => null))?.isFile())))) {
+    if (process.platform === 'win32' && state.target === 'workbuddy' && (name === 'find-config' || (name === 'import' && (!state.modelsFile || !(await fs.stat(state.modelsFile).catch(() => null))?.isFile())))) {
       let found = state.configSearch;
       if (name === 'find-config' || !found?.candidates?.length) {
         const key = (await fs.readFile(path.join(dataDir, 'api-key'), 'utf8')).trim();
@@ -129,37 +146,215 @@ async function trayAction(name, value) {
   } catch (e) { await dialog.showMessageBox({ type: 'error', title: 'OC Ferry', message: '操作失败', detail: e.message }); }
 }
 function targetName(result) {
-  return result?.target === 'dsh' ? 'DSH' : 'WorkBuddy';
+  return result?.target === 'dsh' ? 'DSH' : result?.target === 'hermes' ? 'Hermes' : 'WorkBuddy';
 }
 function importMessage(result) {
   return result.changed === false ? `${targetName(result)} 配置已是最新，共 ${result.count} 个模型，无需重复写入。` : `已将 ${result.count} 个可用模型写入 ${targetName(result)}。`;
 }
 async function startService() {
-  await fs.mkdir(dataDir, { recursive: true });
-  log = createWriteStream(path.join(dataDir, 'app.log'), { flags: 'a' });
-  // 用 Electron 自带的 Node 跑后台服务：最终用户不需要另装 Node。
-  service = fork(path.join(__dirname, '..', 'src', 'main.js'), [], { execPath: process.execPath, execArgv: [],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', FERRY_DATA_DIR: dataDir }, cwd: dataDir, windowsHide: true, silent: true });
-  service.stdout.pipe(log, { end: false }); service.stderr.pipe(log, { end: false });
-  service.on('error', error => { state = { ...state, phase: 'error', message: error.message }; publish(); });
-  service.on('exit', code => {
-    if (!quitting) { state = { ...state, phase: 'error', message: `服务已退出（${code}），请退出后重新启动应用` }; publish(); }
-  });
-  timer = setInterval(readState, 500);
-}
-async function stopService() {
-  clearInterval(timer);
-  if (service && service.exitCode === null && service.signalCode === null) {
-    const exited = new Promise(resolve => service.once('exit', resolve));
-    // 走 IPC 让服务自己收摊：它要在退出前把导入的模型从 WorkBuddy 配置里摘掉。
-    if (service.connected) service.send('shutdown', () => {});
-    const finished = await Promise.race([exited.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 20000))]);
-    if (!finished) {
-      if (process.platform === 'win32') await new Promise(resolve => execFile('taskkill.exe', ['/PID', String(service.pid), '/T', '/F'], { windowsHide: true }, resolve));
-      else service.kill('SIGKILL');
-    }
+  if (quitting) throw new Error('应用正在退出，不能启动服务');
+  if (startingService) throw new Error('服务正在启动，请勿重复启动');
+  if (service && service.exitCode === null && service.signalCode === null) throw new Error('旧服务尚未退出，不能启动新服务');
+  if (shutdownInProgress || (shutdownPromise && !settled)) throw new Error('上一次关闭尚未完成，不能启动新服务');
+  startingService = true;
+  try {
+    shutdownState = 'idle'; currentRequestId = null; lastSeq = 0; legacyFallbackSent = false; settled = false; shutdownResult = null; resultOk = false; exitInfo = null;
+    if (softTimer) { clearTimeout(softTimer); softTimer = null; }
+    if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
+    if (ackTimer) { clearTimeout(ackTimer); ackTimer = null; }
+    shutdownPromise = null;
+    killPromise = Promise.resolve();
+    await fs.mkdir(dataDir, { recursive: true });
+    log = createWriteStream(path.join(dataDir, 'app.log'), { flags: 'a' });
+    // 用 Electron 自带的 Node 跑后台服务：最终用户不需要另装 Node。
+    service = fork(path.join(__dirname, '..', 'src', 'main.js'), [], { execPath: process.execPath, execArgv: [],
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', FERRY_DATA_DIR: dataDir }, cwd: dataDir, windowsHide: true, silent: true });
+    const child = service;
+    child.stdout.pipe(log, { end: false }); child.stderr.pipe(log, { end: false });
+    child.on('error', error => {
+      if (child !== service || quitting || restarting || sessionEnding || shutdownInProgress || shutdownState !== 'idle') return;
+      state = { ...state, phase: 'error', message: error.message }; publish();
+    });
+    child.on('exit', code => {
+      if (child !== service) return;
+      if (quitting || restarting || sessionEnding || shutdownInProgress || shutdownState !== 'idle') return;
+      state = { ...state, phase: 'error', message: `服务已退出（${code}），请退出后重新启动应用` }; publish();
+    });
+    timer = setInterval(readState, 500);
+  } finally {
+    startingService = false;
   }
-  log?.end();
+}
+async function shutdownBackend({ reason }) {
+  if (shutdownPromise) return shutdownPromise;
+  const target = service;
+  if (!target) return 'idle';
+  shutdownInProgress = true;
+  shutdownPromise = (async () => {
+    const requestId = `shutdown-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    currentRequestId = requestId;
+    shutdownState = 'request-sent';
+    settled = false;
+    legacyFallbackSent = false;
+    lastSeq = 0;
+    shutdownResult = null;
+    resultOk = false;
+    exitInfo = null;
+
+    async function forceKill() {
+      if (target.exitCode !== null || target.signalCode !== null) return;
+      if (process.platform === 'win32') {
+        await new Promise(resolve => {
+          let done = false;
+          let guard;
+          const finish = () => { if (done) return; done = true; if (guard) clearTimeout(guard); resolve(); };
+          guard = setTimeout(() => { console.error('taskkill timed out'); finish(); }, 5000);
+          try {
+            execFile('taskkill.exe', ['/PID', String(target.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, error => {
+              if (error) console.error('taskkill failed:', error.message);
+              finish();
+            });
+          } catch (error) { console.error('taskkill could not start:', error.message); finish(); }
+        });
+      } else {
+        try { if (!target.kill('SIGKILL')) console.error('SIGKILL was not delivered'); }
+        catch (error) { console.error('SIGKILL failed:', error.message); }
+      }
+      // 这里只负责"发出"强制终止；是否真的退出由 exit 事件反映，不在本流程里
+      // 再等 5 s 轮询确认，否则总退出时长会在 20 s 硬截止之上叠加最多 10 s。
+    }
+
+    function settle(outcome) {
+      if (settled) return;
+      settled = true;
+      shutdownState = outcome;
+      if (softTimer) { clearTimeout(softTimer); softTimer = null; }
+      if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
+      if (ackTimer) { clearTimeout(ackTimer); ackTimer = null; }
+      if (onMessage) target.removeListener('message', onMessage);
+      if (onExit) target.removeListener('exit', onExit);
+      if (onDisconnect) target.removeListener('disconnect', onDisconnect);
+      const detail = shutdownResult ? ` result=${shutdownResult.ok === true ? 'ok' : 'fail'} cleanupModels=${shutdownResult.cleanupModels} persisted=${shutdownResult.persisted === true} residue=${Array.isArray(shutdownResult.residue) ? shutdownResult.residue.join(',') : ''}` : '';
+      try { log?.write(`${new Date().toISOString()} shutdown ${outcome} reason=${reason} requestId=${requestId}${detail}\n`); } catch {}
+      killPromise = (outcome === 'clean-success' ? Promise.resolve() : forceKill()).catch(error => {
+        console.error('Forced termination failed:', error?.message || error);
+      });
+    }
+
+    let onMessage, onExit, onDisconnect;
+    onMessage = (msg) => {
+      if (settled) return;
+      if (!msg || typeof msg !== 'object') return;
+      // 只接受本次 requestId 的消息；旧协议（requestId 为 null）不得被当成结构化结果。
+      if (msg.requestId !== currentRequestId) return;
+      if (typeof msg.seq === 'number') { if (msg.seq <= lastSeq) return; lastSeq = msg.seq; }
+      if (msg.type === 'shutdown.ack') {
+        if (shutdownState === 'request-sent') shutdownState = 'received';
+        // 只记录实际收到的阶段；state 原样落盘，不推断 ok/fail。
+        try { log?.write(`${new Date().toISOString()} shutdown.ack requestId=${msg.requestId} status=${msg.status} stopping=${msg.stopping}\n`); } catch {}
+      }
+      if (msg.type === 'shutdown.progress') {
+        shutdownState = 'cleaning';
+        const progressDetail = msg.detail === undefined ? '' : ` detail=${JSON.stringify(msg.detail)}`;
+        try { log?.write(`${new Date().toISOString()} shutdown.progress requestId=${msg.requestId} stage=${msg.stage} state=${msg.state}${progressDetail}\n`); } catch {}
+      }
+      if (msg.type === 'shutdown.result') {
+        // result 是唯一权威终态；只接受第一条，迟到的重复/冲突结果不得改写判定。
+        if (shutdownResult) return;
+        shutdownResult = msg;
+        if (msg.ok === true && msg.persisted === true) {
+          resultOk = true;
+          if (exitInfo) {
+            if (exitInfo.code === 0 && !exitInfo.signal) settle('clean-success');
+            else settle('clean-failure');
+          }
+        } else {
+          settle('clean-failure');
+        }
+      }
+    };
+    onExit = (code, signal) => {
+      exitInfo = { code, signal };
+      if (settled) return;
+      if (resultOk) {
+        if (code === 0 && !signal) settle('clean-success');
+        else settle('clean-failure');
+      } else {
+        settle(legacyFallbackSent ? 'legacy-triggered-unconfirmed' : 'backend-exited');
+      }
+    };
+    onDisconnect = () => {
+      if (settled) return;
+      if (resultOk) return;
+      settle('ipc-disconnected');
+    };
+
+    try {
+      target.on('message', onMessage);
+      target.on('exit', onExit);
+      target.on('disconnect', onDisconnect);
+
+      ackTimer = setTimeout(() => {
+        if (settled || legacyFallbackSent) return;
+        // result 已到达就不需要旧协议回退：ACK 丢失不影响结构化结果的权威性。
+        if (shutdownResult) return;
+        if (shutdownState !== 'received' && shutdownState !== 'cleaning' && target.connected) {
+          legacyFallbackSent = true;
+          try { target.send('shutdown', () => {}); }
+          catch (error) { console.error('legacy shutdown could not be sent:', error.message); }
+        }
+      }, 750);
+      softTimer = setTimeout(() => { if (!settled) console.log('shutdown soft-timeout'); }, 15000);
+      hardTimer = setTimeout(() => { if (!settled) settle('wait-timeout'); }, 20000);
+
+      if (!target.connected) {
+        settle('ipc-disconnected');
+      } else if (target.exitCode !== null || target.signalCode !== null) {
+        onExit(target.exitCode, target.signalCode);
+      } else {
+        try {
+          target.send({ v: 1, type: 'shutdown.request', requestId, reason, attempt: 1, budgetMs: 20000, issuedAt: new Date().toISOString() }, error => {
+            if (error && !settled) settle('ipc-disconnected');
+          });
+        } catch (error) {
+          console.error('shutdown.request could not be sent:', error.message);
+          settle('ipc-disconnected');
+        }
+      }
+
+      await new Promise(resolve => {
+        const check = () => {
+          // settle 后立刻放行：强制终止的"发出"已在 settle() 内异步进行，主进程
+          // 不为"确认强制终止完成"再阻塞，保证 request→app.quit 的总预算约 20 s。
+          if (settled) resolve();
+          else setTimeout(check, 50);
+        };
+        check();
+      });
+      return shutdownState;
+    } catch (error) {
+      console.error('Shutdown request failed:', error?.message || error);
+      if (!settled) settle('clean-failure');
+      return shutdownState;
+    } finally {
+      shutdownInProgress = false;
+    }
+  })();
+  return shutdownPromise;
+}
+
+async function stopService(options = {}) {
+  const reason = options.reason || 'tray';
+  clearInterval(timer);
+  try {
+    if (service && service.exitCode === null && service.signalCode === null) {
+      await shutdownBackend({ reason });
+    }
+  } catch (error) {
+    console.error('Shutdown flow failed:', error?.message || error);
+  } finally {
+    log?.end();
+  }
 }
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
@@ -169,10 +364,12 @@ else {
   app.on('window-all-closed', () => {});
   app.on('before-quit', event => {
     if (mayQuit) return;
+    // 会话结束没有可靠的异步清理窗口：已发出非阻塞请求后直接放行，不进入新协议等待。
+    if (sessionEnding) { mayQuit = true; return; }
     event.preventDefault();
     if (quitting) return;
     quitting = true;
-    stopService().finally(() => { mayQuit = true; app.quit(); });
+    stopService({ reason: 'tray' }).finally(() => { mayQuit = true; app.quit(); });
   });
   app.whenReady().then(async () => {
     const { dataDirectory } = await import('../src/platform.js');
@@ -191,7 +388,7 @@ else {
         return { ok: true, result };
       } catch (error) {
         if (name === 'import') await dialog.showMessageBox(window, {
-          type: 'error', title: 'OC Ferry', message: `写入 ${state.target === 'dsh' ? 'DSH' : 'WorkBuddy'} 失败`, detail: error.message, buttons: ['确定'], defaultId: 0, cancelId: 0,
+          type: 'error', title: 'OC Ferry', message: `写入 ${state.target === 'dsh' ? 'DSH' : state.target === 'hermes' ? 'Hermes' : 'WorkBuddy'} 失败`, detail: error.message, buttons: ['确定'], defaultId: 0, cancelId: 0,
         });
         return { ok: false, error: error.message };
       }
@@ -201,6 +398,8 @@ else {
     if (process.platform === 'darwin') trayIcon.setTemplateImage(true);
     tray = new Tray(trayIcon);
     tray.on('click', showWindow);
-    showWindow(); publish(); await startService();
+    if (!startHidden) showWindow();
+    publish();
+    await startService();
   }).catch(error => { dialog.showErrorBox('启动失败', error.message); app.quit(); });
 }

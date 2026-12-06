@@ -15,6 +15,7 @@ import { PROBE_TIMEOUT, probeBody, probeModel, probeFailure, formatUnsupported }
 import { modelResult, withRequestMeta, usableModelIds } from './model-status.js';
 import { atomicWrite, syncModels } from './sync.js';
 import { syncDshProvider, listDshProfiles, locateDshHome } from './dsh-config.js';
+import { syncHermesProvider, locateHermesHome, hermesConfigFile, ensureKeyEnv, KEY_ENV as HERMES_KEY_ENV } from './hermes-config.js';
 import { createProbeCache } from './probe-cache.js';
 
 // 服务端进程：Electron 以 fork 方式拉起它，也可以直接 `npm start` 独立运行。
@@ -35,16 +36,22 @@ let settings = {};
 try { settings = JSON.parse(await fs.readFile(settingsFile, 'utf8')); } catch {}
 const endpoint = `http://127.0.0.1:${port}/v1`;
 let models = [], runtime, binary, stopping = false, refreshing;
+let shutdownState = { requestId: null, phase: 'idle', result: null, lastSeq: 0 };
 let previous = {};
 try { previous = JSON.parse(await fs.readFile(path.join(dataDir, 'status.json'), 'utf8')); } catch {}
-// 写入目标：WorkBuddy 的 models.json，或 DSH 各 profile 的 cordis.patch.yml。
-// 同一时间只认一个目标，切换时把旧目标里自己的条目摘干净。
+// 写入目标：WorkBuddy 的 models.json、DSH 各 profile 的 cordis.patch.yml，
+// 或 Hermes 的 config.yaml。同一时间只认一个目标，切换时把旧目标里自己的条目摘干净。
+const TARGETS = ['workbuddy', 'dsh', 'hermes'];
 const dshHome = locateDshHome();
 let dshProfiles = await listDshProfiles(dshHome);
 const dshAttachment = () => ({ home: dshHome, profiles: dshProfiles.map(profile => profile.name) });
-const target = settings.target === 'dsh' ? 'dsh' : 'workbuddy';
+const hermesHome = locateHermesHome();
+const hermesFile = hermesConfigFile(hermesHome);
+let hermesPresent = await fs.stat(hermesFile).then(stat => stat.isFile(), () => false);
+const hermesInfo = () => ({ home: hermesHome, configFile: hermesFile, present: hermesPresent, keyEnv: HERMES_KEY_ENV });
+const target = TARGETS.includes(settings.target) ? settings.target : 'workbuddy';
 // 状态里会带上一轮留下的检测结果：重启后面板不至于一片空白，但也不当成新结论。
-let state = { useSystemProxy: settings.useSystemProxy === true || (process.platform === 'win32' && settings.useSystemProxy !== false), phase: 'starting', message: '正在启动', endpoint, pid: process.pid, version: '0.2.0', opencodeVersion: null, models: [], excludedModels: settings.excludedModels || [], modelResults: previous.modelResults || {}, sync: null, availableModels: [], probe: { running: false }, target, dsh: dshAttachment() };
+let state = { useSystemProxy: settings.useSystemProxy === true || (process.platform === 'win32' && settings.useSystemProxy !== false), phase: 'starting', message: '正在启动', endpoint, pid: process.pid, version: '0.2.0', opencodeVersion: null, models: [], excludedModels: settings.excludedModels || [], modelResults: previous.modelResults || {}, sync: null, availableModels: [], probe: { running: false }, target, dsh: dshAttachment(), hermes: hermesInfo() };
 // 状态写入串行化：一个慢的异步更新不能盖掉后发生的状态。
 let statusWrites = Promise.resolve();
 function update(patch) {
@@ -52,6 +59,19 @@ function update(patch) {
   const text = JSON.stringify(state, null, 2);
   statusWrites = statusWrites.then(() => atomicWrite(path.join(dataDir, 'status.json'), text)).catch(e => console.error('Status write failed:', e.message));
 }
+async function persistOutcome(outcome) {
+  // 让随后任何 update() 的快照都带上本次 outcome：活动计时器等延迟写入若排在
+  // 本函数之后入队，也不会把已落盘的 shutdown 结果覆盖掉。
+  state = { ...state, shutdown: outcome };
+  try {
+    await atomicWrite(path.join(dataDir, 'status.json'), JSON.stringify(state, null, 2));
+    return true;
+  } catch (e) {
+    console.error('Shutdown outcome write failed:', e.message);
+    return false;
+  }
+}
+
 const logFile = path.join(dataDir, 'opencode.log');
 try { if ((await fs.stat(logFile)).size > 5 * 1024 * 1024) await fs.rename(logFile, logFile + '.previous'); } catch {}
 const log = createWriteStream(logFile, { flags: 'a', mode: 0o600 });
@@ -87,11 +107,23 @@ let modelsFile = process.platform === 'win32'
   : process.env.FERRY_MODELS_FILE || path.join(os.homedir(), '.workbuddy/models.json');
 update({ modelsFile });
 
-// 两个目标的写入形态不同：WorkBuddy 吃一份 models.json 清单，
-// DSH 吃 profile patch 里的 llm-pi-ai provider。对外都返回 {changed, count, target}。
+// 三个目标的写入形态不同：WorkBuddy 吃一份 models.json 清单，
+// DSH 吃 profile patch 里的 llm-pi-ai provider，Hermes 吃 config.yaml 里的 provider 映射。
+// 对外都返回 {changed, count, target}。
 async function writePublished(target, published) {
   if (target === 'dsh')
     return syncDshProvider(dshProfiles, published, endpoint, key, { allowEmpty: true });
+  if (target === 'hermes') {
+    // 收摊（published 为空）时不要求配置文件还在：文件都没了，也就没有自己的条目要摘。
+    if (!hermesPresent && published.length) throw new Error(`未检测到 Hermes 配置；请先运行一次 Hermes（${hermesFile}）`);
+    const result = await syncHermesProvider(hermesFile, published, endpoint, HERMES_KEY_ENV, { allowEmpty: true });
+    // Hermes 的配置里不存明文口令，只存环境变量名。变量没值的话配置是对的、请求却仍会 401，
+    // 所以收摊时不用管，真正写入模型时顺手把变量设好。
+    const keyEnv = published.length
+      ? await ensureKeyEnv(key).catch(error => ({ changed: false, error: error.message }))
+      : { changed: false, skipped: true };
+    return { ...result, keyEnv };
+  }
   if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请点击导入并选择 models.json；首次使用请先在 WorkBuddy 保存一个自定义模型。');
   return syncModels(modelsFile, published, `${endpoint}/chat/completions`, key, { allowEmpty: true, requireExisting: process.platform === 'win32' });
 }
@@ -136,6 +168,7 @@ async function record(model, ok, error, status, code, durationMs, source = 'requ
 const activities = new Map();
 let activityTimer;
 function publishActivity() {
+  if (stopping) return;
   const now = Date.now();
   update({ activity: [...activities.values()].map(a => ({
     model: a.model, sessionID: a.sessionID, status: a.status || 'waiting',
@@ -294,7 +327,7 @@ function watchRuntime(current) {
     // 隔离服务死掉之后所有转发都会失败，与其让 WorkBuddy 一个个超时，不如当场收摊。
     if (!stopping && runtime === current) {
       update({ phase: 'error', message: 'OpenCode 服务退出，请重启代理' });
-      shutdown(1);
+      beginShutdown(1, { reason: 'runtime-exit' });
     }
   });
 }
@@ -387,6 +420,14 @@ async function importModels(selectedFile) {
     if (sync.error) throw new Error(sync.error);
     return sync;
   }
+  if (state.target === 'hermes') {
+    // 同理：Hermes 也可能是应用启动之后才装上的，写入前重新确认配置文件还在。
+    hermesPresent = await fs.stat(hermesFile).then(stat => stat.isFile(), () => false);
+    update({ hermes: hermesInfo() });
+    const sync = await syncPublished();
+    if (sync.error) throw new Error(sync.error);
+    return sync;
+  }
   if (selectedFile !== undefined) {
     await validateModelsFile(selectedFile);
     // 换配置文件之前，先从旧文件里摘掉自己的条目——不然它们会永远留在那儿没人认领。
@@ -406,54 +447,223 @@ async function importModels(selectedFile) {
 // 切换写入目标：旧目标先摘掉自己的条目（否则两处都会指向这个本机转发口，
 // 关掉 OC Ferry 后留下两份死配置），再持久化选择、立刻把当前勾选写进新目标。
 async function setTarget(next) {
-  if (!['workbuddy', 'dsh'].includes(next)) throw new Error('无效的写入目标');
+  if (!TARGETS.includes(next)) throw new Error('无效的写入目标');
   if (stopping || probing || refreshing || configSearch || state.phase !== 'ready') throw new Error('请等待读取和检测完成');
   if (state.target === next) return { target: next, changed: false, count: 0 };
   dshProfiles = await listDshProfiles(dshHome);
+  hermesPresent = await fs.stat(hermesFile).then(stat => stat.isFile(), () => false);
   if (next === 'dsh' && !dshProfiles.length) throw new Error('未检测到 DSH 配置；请先启动一次 DeepSeek Harness（~/.dsh/profiles）');
+  if (next === 'hermes' && !hermesPresent) throw new Error(`未检测到 Hermes 配置；请先运行一次 Hermes（${hermesFile}）`);
   // 等排队中的自动写入落完再清理：否则一次轮末同步可能在切换后又写回旧目标。
   await syncWrites;
   const previous = state.target || 'workbuddy';
   try {
     if (previous === 'dsh' && dshProfiles.length) await syncDshProvider(dshProfiles, [], endpoint, key, { allowEmpty: true });
+    else if (previous === 'hermes' && hermesPresent) await syncHermesProvider(hermesFile, [], endpoint, key, { allowEmpty: true });
     else if (previous === 'workbuddy' && modelsFile) await writePublished('workbuddy', []);
   } catch (error) { throw new Error('清理原写入目标失败：' + error.message); }
   const updated = { ...settings, target: next };
   await atomicWrite(settingsFile, JSON.stringify(updated));
   settings = updated;
-  update({ target: next, dsh: dshAttachment() });
+  update({ target: next, dsh: dshAttachment(), hermes: hermesInfo() });
   const sync = await syncPublished();
   if (sync.error) throw new Error(sync.error);
   return { ...sync, target: next };
 }
 
-async function shutdown(code = 0) {
-  if (stopping) return;
+async function shutdown(code = 0, options = {}) {
+  const reason = options.reason || 'unknown';
+  const requestId = options.requestId || null;
+  if (stopping) {
+    if (requestId && shutdownState.requestId === requestId && shutdownState.result) {
+      try { process.send?.(shutdownState.result); } catch {}
+    } else if (requestId && shutdownState.requestId !== requestId) {
+      try { process.send?.({ v: 1, type: 'shutdown.ack', requestId, seq: ++shutdownState.lastSeq, status: 'duplicate', current: shutdownState, at: new Date().toISOString() }); } catch {}
+    }
+    return;
+  }
   stopping = true;
-  probeAbort.abort();
-  server?.abortAll?.(); server?.closeAllConnections();
-  server?.removeAllListeners('request');
-  // 收摊期间进来的请求直接 503，而不是挂在半死的服务上。
-  server?.on('request', (_req, res) => { res.writeHead(503); res.end(); });
-  // 退出前把自己的模型条目从 WorkBuddy 配置里摘掉，再结束 OpenCode。
-  await syncPublished([]);
-  await runtime?.stop();
-  await refreshing?.catch(() => {});
-  await probeTask;
-  if (code === 0) update({ phase: 'stopped', message: '已停止' });
-  await syncWrites;
-  await probeCache.flush();
-  await statusWrites;
-  log.end(); await fs.unlink(lockFile).catch(() => {});
-  server?.close();
-  process.exit(code);
+  if (activityTimer) { clearInterval(activityTimer); activityTimer = null; }
+  shutdownState = { requestId, phase: 'stopping', result: null, lastSeq: shutdownState.lastSeq };
+
+  const residue = [];
+  let cleanupModels = 'fail';
+  let finalResidue = [];
+  let finalPersisted = false;
+  let finalOk = false;
+  let exitCode = 1;
+  let result;
+
+  const send = (message, callback) => {
+    if (!process.send) return false;
+    try { process.send(message, callback); return true; }
+    catch { return false; }
+  };
+  const stageStates = {};
+  const reportStage = (stage, state, detail = {}) => {
+    if (state !== 'start') stageStates[stage] = state;
+    if (requestId) send({ v: 1, type: 'shutdown.progress', requestId, seq: ++shutdownState.lastSeq, stage, state, detail, at: new Date().toISOString() });
+  };
+  const stageOrder = ['prepare', 'cleanup-models', 'stop-runtime', 'drain', 'flush-state', 'finalize'];
+  const stagesOf = () => stageOrder.filter(s => stageStates[s]).map(s => `${s}:${stageStates[s]}`);
+  const failStage = (stage, error) => {
+    console.error(`Shutdown stage ${stage} failed:`, error?.message || error);
+    if (!residue.includes(`${stage}:fail`)) residue.push(`${stage}:fail`);
+  };
+  function hasErrorField(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value) && Object.prototype.hasOwnProperty.call(value, 'error');
+  }
+  function isLegalSuccess(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    if (hasErrorField(value)) return false;
+    if (value.skipped === true) return false;
+    if (typeof value.changed !== 'boolean') return false;
+    if (!Number.isInteger(value.count) || value.count < 0) return false;
+    if (Object.prototype.hasOwnProperty.call(value, 'backup') && typeof value.backup !== 'string') return false;
+    if (value.target === 'dsh' && !Array.isArray(value.profiles)) return false;
+    if (value.target !== undefined && !TARGETS.includes(value.target)) return false;
+    return true;
+  }
+
+  try {
+    if (requestId) send({ v: 1, type: 'shutdown.ack', requestId, seq: ++shutdownState.lastSeq, status: 'accepted', reason, stopping: true, at: new Date().toISOString() });
+
+    reportStage('prepare', 'start');
+    try {
+      probeAbort.abort();
+      server?.abortAll?.(); server?.closeAllConnections();
+      server?.removeAllListeners('request');
+      server?.on('request', (_req, res) => { res.writeHead(503); res.end(); });
+      reportStage('prepare', 'ok');
+    } catch (error) { failStage('prepare', error); reportStage('prepare', 'fail'); }
+
+    reportStage('cleanup-models', 'start');
+    let sync;
+    let syncThrew = false;
+    try { sync = await syncPublished([]); }
+    catch (error) { syncThrew = true; failStage('cleanup-models', error); }
+    if (syncThrew) cleanupModels = 'fail';
+    else if (hasErrorField(sync)) cleanupModels = 'fail';
+    else if (sync?.skipped === true) cleanupModels = 'skipped';
+    else if (isLegalSuccess(sync)) cleanupModels = 'ok';
+    else cleanupModels = 'fail';
+    if (cleanupModels === 'fail' && !residue.includes('cleanup-models:fail')) residue.push('cleanup-models:fail');
+    if (cleanupModels === 'skipped' && !residue.includes('cleanup-models:skipped')) residue.push('cleanup-models:skipped');
+    reportStage('cleanup-models', cleanupModels, { cleanupModels });
+
+    reportStage('stop-runtime', 'start');
+    try { await runtime?.stop(); reportStage('stop-runtime', 'ok'); }
+    catch (error) { failStage('stop-runtime', error); reportStage('stop-runtime', 'fail'); }
+
+    reportStage('drain', 'start');
+    try {
+      // 两个在途任务都必须先 settle；拒绝不能被吞掉，否则会把未完成的清理报成成功。
+      try { await refreshing; } catch (error) { failStage('drain', error); }
+      try { await probeTask; } catch (error) { failStage('drain', error); }
+      reportStage('drain', residue.includes('drain:fail') ? 'fail' : 'ok');
+    } catch (error) { failStage('drain', error); reportStage('drain', 'fail'); }
+
+    reportStage('flush-state', 'start');
+    try { await syncWrites; } catch (error) { failStage('flush-state', error); }
+    try { await probeCache.flush(); } catch (error) { failStage('flush-state', error); }
+    try {
+      if (code === 0) update({ phase: 'stopped', message: '已停止' });
+    } catch (error) { failStage('flush-state', error); }
+    try { await statusWrites; } catch (error) { failStage('flush-state', error); }
+    reportStage('flush-state', residue.includes('flush-state:fail') ? 'fail' : 'ok');
+
+    // 保留原有行为：退出前移除 service.pid。锁释放的完整证明不在 S1 范围（见设计 §2.5）。
+    reportStage('finalize', 'start');
+    await fs.unlink(lockFile).catch(() => {});
+    reportStage('finalize', 'ok');
+
+    const okCandidate = code === 0 && cleanupModels === 'ok' && residue.length === 0;
+    const base = { requestId, reason, cleanupModels, code, residue: [...residue], persisted: false, ok: false };
+    const provisional = await persistOutcome(base);
+    const confirmed = provisional ? await persistOutcome({ ...base, persisted: true, ok: okCandidate }) : false;
+    if (confirmed) {
+      finalResidue = [...residue];
+      finalPersisted = true;
+      finalOk = okCandidate;
+    } else {
+      if (!residue.includes('flush-state:fail')) residue.push('flush-state:fail');
+      finalResidue = [...residue];
+      finalPersisted = false;
+      finalOk = false;
+      await persistOutcome({ ...base, residue: finalResidue, persisted: false, ok: false });
+    }
+    exitCode = finalOk ? code : 1;
+    result = { type: 'shutdown.result', v: 1, requestId, seq: ++shutdownState.lastSeq, ok: finalOk, exitCode, stages: stagesOf(), cleanupModels, residue: finalResidue, persisted: finalPersisted, at: new Date().toISOString() };
+  } catch (error) {
+    console.error('Shutdown failed unexpectedly:', error?.message || error);
+    if (!residue.includes('finalize:fail')) residue.push('finalize:fail');
+    if (!residue.includes('flush-state:fail')) residue.push('flush-state:fail');
+    finalResidue = [...residue];
+    finalPersisted = false;
+    finalOk = false;
+    exitCode = 1;
+    try { await persistOutcome({ requestId, reason, cleanupModels, code, residue: finalResidue, persisted: false, ok: false }); } catch {}
+    result = { type: 'shutdown.result', v: 1, requestId, seq: ++shutdownState.lastSeq, ok: false, exitCode: 1, stages: stagesOf(), cleanupModels, residue: finalResidue, persisted: false, at: new Date().toISOString() };
+  }
+
+  shutdownState.result = result;
+  shutdownState.phase = 'finished';
+
+  let finished = false;
+  let finishTimer;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (finishTimer) clearTimeout(finishTimer);
+    try { log.end(); } catch {}
+    try { server?.close(); } catch {}
+    process.exit(exitCode);
+  };
+  if (process.send) {
+    // send callback 只证明写入通道；给一个短兜底，避免通道异常时进程永远停在退出阶段。
+    finishTimer = setTimeout(finish, 2000);
+    if (typeof finishTimer.unref === 'function') finishTimer.unref();
+    try { process.send(result, () => finish()); }
+    catch { finish(); }
+  } else {
+    finish();
+  }
+}
+// 所有非 await 的退出入口都走这里：shutdown 内部已兜底，这里的 catch 只处理最后的意外。
+function beginShutdown(code, options) {
+  shutdown(code, options).catch(error => {
+    console.error('Shutdown could not complete:', error?.message || error);
+    process.exit(1);
+  });
 }
 // 被 Electron 强杀时也要有机会收摊：IPC 断开与会话结束都当作退出信号。
-process.on('message', message => { if (message === 'shutdown') shutdown(); });
-process.on('disconnect', () => shutdown());
-process.on('SIGTERM', () => shutdown()); process.on('SIGINT', () => shutdown());
-process.on('uncaughtException', e => { update({ phase: 'error', message: e.message }); shutdown(1); });
-process.on('unhandledRejection', e => { update({ phase: 'error', message: String(e?.message || e) }); shutdown(1); });
+process.on('message', message => {
+  if (message === 'shutdown') {
+    if (stopping) {
+      if (shutdownState.requestId) {
+        try { process.send?.({ v: 1, type: 'shutdown.ack', requestId: shutdownState.requestId, seq: ++shutdownState.lastSeq, status: 'duplicate', reason: 'legacy', at: new Date().toISOString() }); } catch {}
+      }
+      return;
+    }
+    beginShutdown(0, { reason: 'legacy' });
+    return;
+  }
+  if (message && typeof message === 'object' && message.type === 'shutdown.request') {
+    if (stopping) {
+      if (message.requestId && shutdownState.requestId === message.requestId && shutdownState.result) {
+        try { process.send?.(shutdownState.result); } catch {}
+      } else if (message.requestId) {
+        try { process.send?.({ v: 1, type: 'shutdown.ack', requestId: message.requestId, seq: ++shutdownState.lastSeq, status: 'duplicate', current: shutdownState, at: new Date().toISOString() }); } catch {}
+      }
+      return;
+    }
+    beginShutdown(0, { reason: message.reason || 'ipc', requestId: message.requestId });
+  }
+});
+process.on('disconnect', () => beginShutdown(0, { reason: 'disconnect' }));
+process.on('SIGTERM', () => beginShutdown(0, { reason: 'SIGTERM' })); process.on('SIGINT', () => beginShutdown(0, { reason: 'SIGINT' }));
+process.on('uncaughtException', e => { update({ phase: 'error', message: e.message }); beginShutdown(1, { reason: 'uncaughtException' }); });
+process.on('unhandledRejection', e => { update({ phase: 'error', message: String(e?.message || e) }); beginShutdown(1, { reason: 'unhandledRejection' }); });
 try {
   update({ phase: 'starting' });
   const cached = await probeCache.load();
@@ -495,4 +705,4 @@ try {
   // 不必等这一轮真正要探测的那几个跑完（轮末还会再同步一次）。
   if (!stopping && round?.reused) await syncPublished();
   console.log(`OC Ferry ready at ${endpoint}; ${models.length} free models; probe cache hit ${round?.reused ?? 0}, probing ${round?.probing ?? 0}`);
-} catch (e) { update({ phase: 'error', message: e.message }); if (!runtime) await shutdown(1); }
+} catch (e) { update({ phase: 'error', message: e.message }); if (!runtime) await shutdown(1, { reason: 'startup-failed' }); }

@@ -88,6 +88,8 @@
     "macos",
     "windows",
     "dsh",
-    "deepseek-harness"
+    "deepseek-harness",
+    "hermes",
+    "hermes-agent"
   ]
 }
