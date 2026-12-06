@@ -15,7 +15,7 @@ import { PROBE_TIMEOUT, probeBody, probeModel, probeFailure, formatUnsupported }
 import { modelResult, withRequestMeta, usableModelIds } from './model-status.js';
 import { atomicWrite, syncModels } from './sync.js';
 import { syncDshProvider, listDshProfiles, locateDshHome } from './dsh-config.js';
-import { syncHermesProvider, locateHermesHome, hermesConfigFile, ensureKeyEnv, KEY_ENV as HERMES_KEY_ENV } from './hermes-config.js';
+import { syncHermesProvider, locateHermesHome, hermesConfigFile } from './hermes-config.js';
 import { createProbeCache } from './probe-cache.js';
 
 // 服务端进程：Electron 以 fork 方式拉起它，也可以直接 `npm start` 独立运行。
@@ -48,7 +48,7 @@ const dshAttachment = () => ({ home: dshHome, profiles: dshProfiles.map(profile 
 const hermesHome = locateHermesHome();
 const hermesFile = hermesConfigFile(hermesHome);
 let hermesPresent = await fs.stat(hermesFile).then(stat => stat.isFile(), () => false);
-const hermesInfo = () => ({ home: hermesHome, configFile: hermesFile, present: hermesPresent, keyEnv: HERMES_KEY_ENV });
+const hermesInfo = () => ({ home: hermesHome, configFile: hermesFile, present: hermesPresent });
 const target = TARGETS.includes(settings.target) ? settings.target : 'workbuddy';
 // 状态里会带上一轮留下的检测结果：重启后面板不至于一片空白，但也不当成新结论。
 let state = { useSystemProxy: settings.useSystemProxy === true || (process.platform === 'win32' && settings.useSystemProxy !== false), phase: 'starting', message: '正在启动', endpoint, pid: process.pid, version: '0.2.0', opencodeVersion: null, models: [], excludedModels: settings.excludedModels || [], modelResults: previous.modelResults || {}, sync: null, availableModels: [], probe: { running: false }, target, dsh: dshAttachment(), hermes: hermesInfo() };
@@ -116,13 +116,7 @@ async function writePublished(target, published) {
   if (target === 'hermes') {
     // 收摊（published 为空）时不要求配置文件还在：文件都没了，也就没有自己的条目要摘。
     if (!hermesPresent && published.length) throw new Error(`未检测到 Hermes 配置；请先运行一次 Hermes（${hermesFile}）`);
-    const result = await syncHermesProvider(hermesFile, published, endpoint, HERMES_KEY_ENV, { allowEmpty: true });
-    // Hermes 的配置里不存明文口令，只存环境变量名。变量没值的话配置是对的、请求却仍会 401，
-    // 所以收摊时不用管，真正写入模型时顺手把变量设好。
-    const keyEnv = published.length
-      ? await ensureKeyEnv(key).catch(error => ({ changed: false, error: error.message }))
-      : { changed: false, skipped: true };
-    return { ...result, keyEnv };
+    return syncHermesProvider(hermesFile, published, endpoint, key, { allowEmpty: true });
   }
   if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请点击导入并选择 models.json；首次使用请先在 WorkBuddy 保存一个自定义模型。');
   return syncModels(modelsFile, published, `${endpoint}/chat/completions`, key, { allowEmpty: true, requireExisting: process.platform === 'win32' });
@@ -457,11 +451,15 @@ async function setTarget(next) {
   // 等排队中的自动写入落完再清理：否则一次轮末同步可能在切换后又写回旧目标。
   await syncWrites;
   const previous = state.target || 'workbuddy';
-  try {
-    if (previous === 'dsh' && dshProfiles.length) await syncDshProvider(dshProfiles, [], endpoint, key, { allowEmpty: true });
-    else if (previous === 'hermes' && hermesPresent) await syncHermesProvider(hermesFile, [], endpoint, key, { allowEmpty: true });
-    else if (previous === 'workbuddy' && modelsFile) await writePublished('workbuddy', []);
-  } catch (error) { throw new Error('清理原写入目标失败：' + error.message); }
+  // FERRY_NO_SYNC=1 的语义是「完全不写客户端配置」，切换目标时的清理也必须让路，
+  // 否则想只看看界面就会把旧目标里的条目真删掉。
+  if (process.env.FERRY_NO_SYNC !== '1') {
+    try {
+      if (previous === 'dsh' && dshProfiles.length) await syncDshProvider(dshProfiles, [], endpoint, key, { allowEmpty: true });
+      else if (previous === 'hermes' && hermesPresent) await syncHermesProvider(hermesFile, [], endpoint, key, { allowEmpty: true });
+      else if (previous === 'workbuddy' && modelsFile) await writePublished('workbuddy', []);
+    } catch (error) { throw new Error('清理原写入目标失败：' + error.message); }
+  }
   const updated = { ...settings, target: next };
   await atomicWrite(settingsFile, JSON.stringify(updated));
   settings = updated;

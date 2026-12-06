@@ -319,6 +319,8 @@ function syncText() {
   if (state.configSearch?.running) return 'OpenCode 正在只读查找 WorkBuddy 配置…';
   if (state.configSearch?.candidates?.length > 1 && !state.modelsFile && state.target === 'workbuddy') return '已找到配置文件，点击导入 WorkBuddy 使用最近访问的一份。';
   if (state.sync?.error) return state.sync.error;
+  // 调试模式（FERRY_NO_SYNC=1）下什么都没写，不能显示成「已写入」。
+  if (state.sync?.skipped) return `已跳过写入（FERRY_NO_SYNC=1）· 当前目标 ${targetName(state.sync.target)}`;
   if (state.sync?.time) return `已写入 ${state.sync.count ?? 0} 个模型到 ${targetName(state.sync.target)} · 再次检测后需点击${writeLabel()} 更新`;
   return `首次读取和检测完成后自动写入${targetName()}`;
 }
