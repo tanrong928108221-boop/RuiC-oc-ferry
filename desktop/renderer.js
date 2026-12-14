@@ -92,28 +92,43 @@ function chatOnly(model) {
   return !!(state.modelResults?.[model.id]?.chatOnly || model.chatOnly);
 }
 
-// 写入目标的三种文案（名词 / 按钮 / 路径）集中在这里，
-// 免得界面上一处说 WorkBuddy、另一处还在说旧目标。
-function targetName(value = state.target) {
+// 写入目标的文案（名词 / 按钮 / 路径）集中在这里。
+// 目标现在可多选：一个名字、多个名字用「、」连接，按钮统一叫「写入全部目标」。
+function activeTargets() {
+  // 空数组是「用户主动全关」，必须原样保留；只有字段缺失（旧版本状态）才 fallback。
+  return Array.isArray(state.targets) ? state.targets : [state.target || 'workbuddy'];
+}
+
+function targetName(value) {
+  if (value === undefined) return targetName(activeTargets());
+  if (Array.isArray(value)) return value.length ? value.map(targetName).join('、') : '未启用目标';
   return value === 'dsh' ? 'DSH' : value === 'hermes' ? 'Hermes' : 'WorkBuddy';
 }
 
 function writeLabel() {
-  return state.target === 'dsh' ? '写入 DSH' : state.target === 'hermes' ? '写入 Hermes' : '导入 WorkBuddy';
+  const active = activeTargets();
+  if (!active.length) return '未启用目标';
+  return active.length > 1 ? '写入全部目标' : `写入 ${targetName(active[0])}`;
 }
 
-function targetPath() {
-  if (state.target === 'dsh') {
+function targetPathFor(name) {
+  if (name === 'dsh') {
     const profiles = state.dsh?.profiles || [];
     if (!profiles.length) return '未检测到 DSH profile；请先启动一次 DeepSeek Harness';
     return `${state.dsh.home}/profiles/{${profiles.join(', ')}}/cordis.patch.yml`;
   }
-  if (state.target === 'hermes') {
+  if (name === 'hermes') {
     const info = state.hermes;
     if (!info?.present) return `未检测到 Hermes 配置（${info?.configFile || 'config.yaml'}）；请先运行一次 Hermes`;
     return info.configFile;
   }
   return state.modelsFile || '尚未定位配置文件，导入时查找或选择';
+}
+
+function targetPath() {
+  const active = activeTargets();
+  if (!active.length) return '尚未启用目标；点上方按钮启用 WorkBuddy、DSH 或 Hermes';
+  return active.map(name => `${targetName(name)}：${targetPathFor(name)}`).join('\n');
 }
 
 function label(model) {
@@ -216,7 +231,7 @@ function renderModels() {
   // 活动计时仅更新状态条。行内容未变时保留 DOM，避免轮询打断滚动和键盘操作。
   const signature = JSON.stringify([
     state.models, state.modelResults, state.probe, state.availableModels, state.excludedModels,
-    (state.activity || []).map(activity => activity.model), controlsBusy(), state.phase, state.target, selected
+    (state.activity || []).map(activity => activity.model), controlsBusy(), state.phase, activeTargets(), selected
   ]);
   if (signature === lastSignature) return;
   lastSignature = signature;
@@ -316,21 +331,25 @@ function renderAction(id, title, busyTitle, active) {
 }
 
 function syncText() {
+  if (!activeTargets().length) return '未启用写入目标；点上方按钮启用后会自动写入';
   if (state.configSearch?.running) return 'OpenCode 正在只读查找 WorkBuddy 配置…';
-  if (state.configSearch?.candidates?.length > 1 && !state.modelsFile && state.target === 'workbuddy') return '已找到配置文件，点击导入 WorkBuddy 使用最近访问的一份。';
+  if (state.configSearch?.candidates?.length > 1 && !state.modelsFile && activeTargets().includes('workbuddy')) return '已找到配置文件，点击写入目标使用最近访问的一份。';
   if (state.sync?.error) return state.sync.error;
+  const synced = Array.isArray(state.sync?.targets) ? state.sync.targets : activeTargets();
   // 调试模式（FERRY_NO_SYNC=1）下什么都没写，不能显示成「已写入」。
-  if (state.sync?.skipped) return `已跳过写入（FERRY_NO_SYNC=1）· 当前目标 ${targetName(state.sync.target)}`;
-  if (state.sync?.time) return `已写入 ${state.sync.count ?? 0} 个模型到 ${targetName(state.sync.target)} · 再次检测后需点击${writeLabel()} 更新`;
-  return `首次读取和检测完成后自动写入${targetName()}`;
+  if (state.sync?.skipped) return `已跳过写入（FERRY_NO_SYNC=1）· 当前目标 ${targetName(synced)}`;
+  if (state.sync?.time) return `已写入 ${state.sync.count ?? 0} 个模型到 ${targetName(synced)} · 再次检测后需点击${writeLabel()} 更新`;
+  return `首次读取和检测完成后自动写入 ${targetName(activeTargets())}`;
 }
 
 function render() {
   const busy = controlsBusy();
-  for (const id of ['refresh', 'probe', 'import']) $(id).disabled = busy;
+  for (const id of ['refresh', 'probe']) $(id).disabled = busy;
+  $('import').disabled = busy || !activeTargets().length;
+  const enabled = activeTargets();
   for (const button of document.querySelectorAll('[data-target-choice]')) {
     button.disabled = busy;
-    button.setAttribute('aria-pressed', String(button.dataset.targetChoice === (state.target || 'workbuddy')));
+    button.setAttribute('aria-pressed', String(enabled.includes(button.dataset.targetChoice)));
   }
   $('restart').hidden = state.phase !== 'error';
   $('restart').disabled = operationBusy();
@@ -338,7 +357,7 @@ function render() {
   $('proxy').checked = state.useSystemProxy === true;
   renderAction('refresh', '读取免费模型', '正在读取…', pendingAction === 'refresh' || state.actionBusy === 'refresh');
   renderAction('probe', '检测全部', '正在检测…', pendingAction === 'probe' || state.actionBusy === 'probe' || state.probe?.running);
-  renderAction('import', writeLabel(), state.target === 'workbuddy' ? '正在导入…' : '正在写入…', pendingAction === 'import' || state.actionBusy === 'import');
+  renderAction('import', writeLabel(), activeTargets().includes('workbuddy') ? '正在导入…' : '正在写入…', pendingAction === 'import' || state.actionBusy === 'import');
 
   setText('discovered', state.models?.length || 0);
   setText('available', state.availableModels?.length || 0);
@@ -346,8 +365,8 @@ function render() {
   const chosen = (state.availableModels || []).filter(id => !(state.excludedModels || []).includes(id)).length;
   setText('selected-count', `已选 ${chosen} 个可用模型`);
   const path = targetPath();
-  setText('target-file', path);
-  $('target-file').title = state.target === 'workbuddy' ? state.modelsFile || '' : path;
+  setText('target-file', path.replace(/\n/g, ' · '));
+  $('target-file').title = path.replace(/\n/g, '\n');
   setText('sync', syncText());
   $('sync').classList.toggle('error-text', !!state.sync?.error && syncText() === state.sync.error);
 
@@ -373,7 +392,7 @@ function canRun(name, value) {
   if (name === 'restart') return state.phase === 'error';
   if (name === 'system-proxy') return ['ready', 'error'].includes(state.phase);
   if (state.phase !== 'ready') return false;
-  if (name === 'target') return ['workbuddy', 'dsh', 'hermes'].includes(value) && value !== state.target;
+  if (name === 'target') return ['workbuddy', 'dsh', 'hermes'].includes(value);
   return name !== 'selection' || !!state.availableModels?.includes(value?.model);
 }
 
@@ -391,7 +410,7 @@ async function run(name, value) {
     }
     if (name === 'import') {
       const result = response.result;
-      const target = targetName(result.target);
+      const target = targetName(result.targets?.length ? result.targets : result.target);
       feedback(result.canceled ? '已取消写入，配置未更改。'
         : result.changed === false ? `${target} 配置已是最新，共 ${result.count} 个模型，无需重复写入。`
         : `写入完成，已将 ${result.count} 个可用模型写入 ${target}。`);
@@ -399,11 +418,12 @@ async function run(name, value) {
     if (name === 'target') {
       const result = response.result;
       state.target = result.target;
+      state.targets = result.targets;
       const target = targetName(result.target);
-      feedback(result.changed === false && result.count
-        ? `已切换到 ${target}，配置已是最新，共 ${result.count} 个模型。`
-        : result.count ? `已切换到 ${target}，写入 ${result.count} 个可用模型。`
-        : `已切换到 ${target}，当前没有勾选可用模型，配置已清空。`);
+      const on = result.targets?.includes(result.target);
+      feedback(on
+        ? (result.count ? `已启用 ${target}，写入 ${result.count} 个可用模型（当前目标：${targetName(result.targets)}）。` : `已启用 ${target}（当前没有勾选可用模型）。`)
+        : `已关闭 ${target}，已从该目标移除配置（其余目标保持不变）。`);
     }
   } catch (error) {
     feedback(error.message, true);

@@ -64,13 +64,11 @@ function publish() {
     { label: '打开控制面板', click: showWindow }, { type: 'separator' },
     { label: '重新扫描免费模型', enabled: !busy, click: () => trayAction('refresh') },
     { label: '检测全部模型', enabled: !busy, click: () => trayAction('probe') },
-    { label: state.target === 'dsh' ? '写入 DSH' : state.target === 'hermes' ? '写入 Hermes' : '导入 WorkBuddy', enabled: !busy, click: () => trayAction('import') },
-    { label: '写入目标', submenu: [
-      { label: 'WorkBuddy', type: 'radio', checked: (state.target || 'workbuddy') === 'workbuddy', enabled: !busy, click: () => trayAction('target', 'workbuddy') },
-      { label: 'DSH', type: 'radio', checked: state.target === 'dsh', enabled: !busy, click: () => trayAction('target', 'dsh') },
-      { label: 'Hermes', type: 'radio', checked: state.target === 'hermes', enabled: !busy, click: () => trayAction('target', 'hermes') },
+    { label: importLabel(state), enabled: !busy && enabledTargets(state).length > 0, click: () => trayAction('import') },
+    { label: '写入目标（可多选）', submenu: [
+      ...['workbuddy', 'dsh', 'hermes'].map(name => ({ label: targetLabel(name), type: 'checkbox', checked: enabledTargets(state).includes(name), enabled: !busy, click: () => trayAction('target', name) })),
     ] },
-    ...(process.platform === 'win32' && state.target === 'workbuddy' ? [{ label: '自动查找 WorkBuddy 配置…', enabled: !busy, click: () => trayAction('find-config') }, { label: '选择 WorkBuddy 配置…', enabled: !busy, click: () => trayAction('choose-config') }] : []),
+    ...(process.platform === 'win32' && enabledTargets(state).includes('workbuddy') ? [{ label: '自动查找 WorkBuddy 配置…', enabled: !busy, click: () => trayAction('find-config') }, { label: '选择 WorkBuddy 配置…', enabled: !busy, click: () => trayAction('choose-config') }] : []),
     { label: '模型状态', submenu: (state.models || []).map(m => ({ label: `OC · ${m.name} · ${available.has(m.id) ? state.modelResults?.[m.id]?.chatOnly ? '可用 · 仅对话' : '可用' : '不可用'}`, enabled: false })) },
     { type: 'separator' }, { label: '退出 OC Ferry', click: () => app.quit() },
   ]));
@@ -102,7 +100,7 @@ async function action(name, value) {
   try {
     let modelsFile;
     // Windows 上先尝试自动查找配置：找到就转成 import，没找到再让用户手动选。
-    if (process.platform === 'win32' && state.target === 'workbuddy' && (name === 'find-config' || (name === 'import' && (!state.modelsFile || !(await fs.stat(state.modelsFile).catch(() => null))?.isFile())))) {
+    if (process.platform === 'win32' && enabledTargets(state).includes('workbuddy') && (name === 'find-config' || (name === 'import' && (!state.modelsFile || !(await fs.stat(state.modelsFile).catch(() => null))?.isFile())))) {
       let found = state.configSearch;
       if (name === 'find-config' || !found?.candidates?.length) {
         const key = (await fs.readFile(path.join(dataDir, 'api-key'), 'utf8')).trim();
@@ -142,11 +140,23 @@ async function trayAction(name, value) {
   try {
     const result = await action(name, value);
     if (['import', 'choose-config', 'find-config', 'target'].includes(name) && !result.canceled) await dialog.showMessageBox({
-      type: 'info', title: 'OC Ferry', message: name === 'target' ? `已切换到 ${targetName(result)}` : result.changed === false ? '配置已是最新' : '写入完成', detail: importMessage(result) });
+      type: 'info', title: 'OC Ferry', message: name === 'target' ? `${result.targets?.includes(result.target) ? '已启用' : '已关闭'} ${targetLabel(result.target)}` : result.changed === false ? '配置已是最新' : '写入完成', detail: importMessage(result) });
   } catch (e) { await dialog.showMessageBox({ type: 'error', title: 'OC Ferry', message: '操作失败', detail: e.message }); }
 }
+function targetLabel(name) {
+  return name === 'dsh' ? 'DSH' : name === 'hermes' ? 'Hermes' : 'WorkBuddy';
+}
+// 状态里的 targets 是数组，空数组表示用户主动全关；只有字段缺失（旧版本）才回退。
+function enabledTargets(state) {
+  return Array.isArray(state.targets) ? state.targets : [state.target || 'workbuddy'];
+}
+function importLabel(state) {
+  const names = enabledTargets(state);
+  if (!names.length) return '未启用目标';
+  return names.length > 1 ? '写入全部目标' : `写入 ${targetLabel(names[0])}`;
+}
 function targetName(result) {
-  return result?.target === 'dsh' ? 'DSH' : result?.target === 'hermes' ? 'Hermes' : 'WorkBuddy';
+  return Array.isArray(result?.targets) && result.targets.length ? result.targets.map(targetLabel).join('、') : targetLabel(result?.target);
 }
 function importMessage(result) {
   return result.changed === false ? `${targetName(result)} 配置已是最新，共 ${result.count} 个模型，无需重复写入。` : `已将 ${result.count} 个可用模型写入 ${targetName(result)}。`;
@@ -388,7 +398,7 @@ else {
         return { ok: true, result };
       } catch (error) {
         if (name === 'import') await dialog.showMessageBox(window, {
-          type: 'error', title: 'OC Ferry', message: `写入 ${state.target === 'dsh' ? 'DSH' : state.target === 'hermes' ? 'Hermes' : 'WorkBuddy'} 失败`, detail: error.message, buttons: ['确定'], defaultId: 0, cancelId: 0,
+          type: 'error', title: 'OC Ferry', message: `写入 ${enabledTargets(state).map(targetLabel).join('、')} 失败`, detail: error.message, buttons: ['确定'], defaultId: 0, cancelId: 0,
         });
         return { ok: false, error: error.message };
       }

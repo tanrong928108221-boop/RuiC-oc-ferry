@@ -1,0 +1,11 @@
+ M desktop/main.cjs
+ M src/main.js
+?? .workbuddy-ai/
+?? OC-Ferry-Final-Completion-Roadmap.md
+?? OC-Ferry-R1a-Implementation-Plan.md
+?? OC-Ferry-R1a-S1-Safe-Shutdown-Design.md
+?? OC-Ferry-Roadmap-Minimal-Revision.md
+?? P0.5-Closure-Record.md
+?? P0.5-Hermes-Compatibility-Report.md
+?? P0.5-Hermes-Supplemental-Evidence-Report.md
+?? backups/

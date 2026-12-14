@@ -1,0 +1,17 @@
+.workbuddy-ai/memory/2026-11-24.md
+OC-Ferry-Final-Completion-Roadmap.md
+OC-Ferry-R1a-Implementation-Plan.md
+OC-Ferry-R1a-S1-Safe-Shutdown-Design.md
+OC-Ferry-Roadmap-Minimal-Revision.md
+P0.5-Closure-Record.md
+P0.5-Hermes-Compatibility-Report.md
+P0.5-Hermes-Supplemental-Evidence-Report.md
+backups/pre-hermes-dev-20261129-140500/git-diff-staged.patch
+backups/pre-hermes-dev-20261129-140500/git-diff-unstaged.patch
+backups/pre-hermes-dev-20261129-140500/git-status.txt
+backups/pre-hermes-dev-20261129-140500/main.cjs
+backups/pre-hermes-dev-20261129-140500/main.js
+backups/pre-hermes-dev-20261129-140500/package-lock.json
+backups/pre-hermes-dev-20261129-140500/package.json
+backups/pre-hermes-dev-20261129-140500/preload.cjs
+backups/pre-hermes-dev-20261129-140500/untracked-files.txt

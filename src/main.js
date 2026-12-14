@@ -13,7 +13,7 @@ import { systemProxyEnvironment } from './system-proxy.js';
 import { prepare, BridgeError } from './protocol.js';
 import { PROBE_TIMEOUT, probeBody, probeModel, probeFailure, formatUnsupported } from './probe.js';
 import { modelResult, withRequestMeta, usableModelIds } from './model-status.js';
-import { atomicWrite, syncModels } from './sync.js';
+import { atomicWrite, syncModels, normalizeTargets, toggleTarget, aggregateSyncResults } from './sync.js';
 import { syncDshProvider, listDshProfiles, locateDshHome } from './dsh-config.js';
 import { syncHermesProvider, locateHermesHome, hermesConfigFile } from './hermes-config.js';
 import { createProbeCache } from './probe-cache.js';
@@ -39,8 +39,9 @@ let models = [], runtime, binary, stopping = false, refreshing;
 let shutdownState = { requestId: null, phase: 'idle', result: null, lastSeq: 0 };
 let previous = {};
 try { previous = JSON.parse(await fs.readFile(path.join(dataDir, 'status.json'), 'utf8')); } catch {}
-// 写入目标：WorkBuddy 的 models.json、DSH 各 profile 的 cordis.patch.yml，
-// 或 Hermes 的 config.yaml。同一时间只认一个目标，切换时把旧目标里自己的条目摘干净。
+// 写入目标：WorkBuddy 的 models.json、DSH 各 profile 的 cordis.patch.yml、
+// Hermes 的 config.yaml。三者可以同时启用，客人随时换客户端都不用重新导入；
+// 取消某个目标时只摘掉它自己的条目，其余目标保持原样。
 const TARGETS = ['workbuddy', 'dsh', 'hermes'];
 const dshHome = locateDshHome();
 let dshProfiles = await listDshProfiles(dshHome);
@@ -49,9 +50,11 @@ const hermesHome = locateHermesHome();
 const hermesFile = hermesConfigFile(hermesHome);
 let hermesPresent = await fs.stat(hermesFile).then(stat => stat.isFile(), () => false);
 const hermesInfo = () => ({ home: hermesHome, configFile: hermesFile, present: hermesPresent });
-const target = TARGETS.includes(settings.target) ? settings.target : 'workbuddy';
+const targets = normalizeTargets(settings);
+// target 保留为「最近操作的那一个」，仅用于兼容旧的显示逻辑；真正的启用集合是 targets。
+const target = targets[0] || 'workbuddy';
 // 状态里会带上一轮留下的检测结果：重启后面板不至于一片空白，但也不当成新结论。
-let state = { useSystemProxy: settings.useSystemProxy === true || (process.platform === 'win32' && settings.useSystemProxy !== false), phase: 'starting', message: '正在启动', endpoint, pid: process.pid, version: '0.2.0', opencodeVersion: null, models: [], excludedModels: settings.excludedModels || [], modelResults: previous.modelResults || {}, sync: null, availableModels: [], probe: { running: false }, target, dsh: dshAttachment(), hermes: hermesInfo() };
+let state = { useSystemProxy: settings.useSystemProxy === true || (process.platform === 'win32' && settings.useSystemProxy !== false), phase: 'starting', message: '正在启动', endpoint, pid: process.pid, version: '0.2.0', opencodeVersion: null, models: [], excludedModels: settings.excludedModels || [], modelResults: previous.modelResults || {}, sync: null, availableModels: [], probe: { running: false }, target, targets, dsh: dshAttachment(), hermes: hermesInfo() };
 // 状态写入串行化：一个慢的异步更新不能盖掉后发生的状态。
 let statusWrites = Promise.resolve();
 function update(patch) {
@@ -111,26 +114,39 @@ update({ modelsFile });
 // DSH 吃 profile patch 里的 llm-pi-ai provider，Hermes 吃 config.yaml 里的 provider 映射。
 // 对外都返回 {changed, count, target}。
 async function writePublished(target, published) {
-  if (target === 'dsh')
+  // 收摊（published 为空）时配置不在了是正常情况：没有自己的条目要摘，直接算成功。
+  // 否则用户卸载了 DSH / 删了配置，就再也关不掉这个目标了。
+  const closing = published.length === 0;
+  if (target === 'dsh') {
+    if (closing && !dshProfiles.length) return { changed: false, count: 0, target };
     return syncDshProvider(dshProfiles, published, endpoint, key, { allowEmpty: true });
+  }
   if (target === 'hermes') {
-    // 收摊（published 为空）时不要求配置文件还在：文件都没了，也就没有自己的条目要摘。
-    if (!hermesPresent && published.length) throw new Error(`未检测到 Hermes 配置；请先运行一次 Hermes（${hermesFile}）`);
+    if (!hermesPresent && !closing) throw new Error(`未检测到 Hermes 配置；请先运行一次 Hermes（${hermesFile}）`);
     return syncHermesProvider(hermesFile, published, endpoint, key, { allowEmpty: true });
   }
-  if (!modelsFile) throw new Error('未找到有效的 WorkBuddy 配置，请点击导入并选择 models.json；首次使用请先在 WorkBuddy 保存一个自定义模型。');
+  if (!modelsFile) {
+    if (closing) return { changed: false, count: 0, target };
+    throw new Error('未找到有效的 WorkBuddy 配置，请点击导入并选择 models.json；首次使用请先在 WorkBuddy 保存一个自定义模型。');
+  }
   return syncModels(modelsFile, published, `${endpoint}/chat/completions`, key, { allowEmpty: true, requireExisting: process.platform === 'win32' });
 }
 
 // 导入的写操作也串行化：两次并发写入会把同一份配置写乱。
+// 一次同步写进所有启用的目标；各目标独立记录结果，一个失败不影响其它目标。
 function syncPublished(published = publishedModels().filter(m => !(settings.excludedModels || []).includes(m.id))) {
   syncWrites = syncWrites.then(async () => {
+    const active = state.targets || [];
     let sync;
-    const active = state.target || 'workbuddy';
-    if (process.env.FERRY_NO_SYNC === '1') sync = { skipped: true, count: published.length, target: active };
-    else {
-      try { sync = await writePublished(active, published); }
-      catch (e) { sync = { error: e.message, target: active }; }
+    if (process.env.FERRY_NO_SYNC === '1') {
+      sync = { skipped: true, count: published.length, targets: active };
+    } else {
+      const results = [];
+      for (const name of active) {
+        try { results.push(await writePublished(name, published)); }
+        catch (e) { results.push({ error: e.message, target: name }); }
+      }
+      sync = aggregateSyncResults(results, active);
     }
     update({ sync: { ...sync, time: new Date().toISOString() } });
     return sync;
@@ -405,29 +421,24 @@ async function selectModel(model, selected) {
 
 async function importModels(selectedFile) {
   if (stopping || probing || refreshing || configSearch || state.phase !== 'ready') throw new Error('请等待读取和检测完成后导入');
-  if (state.target === 'dsh') {
-    // profile 可能是应用启动后才出现的（先开 DSH 再开 OC Ferry 之外的顺序），
-    // 每次写入前重扫一次，不把一份过期目录当成事实。
+  // profile / Hermes 配置可能是应用启动后才出现的，写入前逐个目标重扫一次，
+  // 不把一份过期目录当成事实。
+  if (state.targets?.includes('dsh')) {
     dshProfiles = await listDshProfiles(dshHome);
     update({ dsh: dshAttachment() });
-    const sync = await syncPublished();
-    if (sync.error) throw new Error(sync.error);
-    return sync;
   }
-  if (state.target === 'hermes') {
-    // 同理：Hermes 也可能是应用启动之后才装上的，写入前重新确认配置文件还在。
+  if (state.targets?.includes('hermes')) {
     hermesPresent = await fs.stat(hermesFile).then(stat => stat.isFile(), () => false);
     update({ hermes: hermesInfo() });
-    const sync = await syncPublished();
-    if (sync.error) throw new Error(sync.error);
-    return sync;
   }
   if (selectedFile !== undefined) {
     await validateModelsFile(selectedFile);
-    // 换配置文件之前，先从旧文件里摘掉自己的条目——不然它们会永远留在那儿没人认领。
+    // 换 WorkBuddy 配置文件：只从旧 models.json 摘自己的条目。
+    // 这里必须点名 workbuddy——写成 syncPublished([]) 会把 DSH / Hermes
+    // 里刚写好的条目一起清掉，那等于用户换个文件就毁掉另外两个客户端的配置。
     if (modelsFile && modelsFile !== selectedFile && await fs.stat(modelsFile).catch(e => { if (e.code === 'ENOENT') return null; throw e; })) {
-      const cleanup = await syncPublished([]);
-      if (cleanup.error) throw new Error(cleanup.error);
+      try { await writePublished('workbuddy', []); }
+      catch (error) { throw new Error('清理旧 WorkBuddy 配置失败：' + error.message); }
     }
     const nextSettings = { ...settings, workBuddyModelsFile: selectedFile };
     await atomicWrite(settingsFile, JSON.stringify(nextSettings));
@@ -438,35 +449,34 @@ async function importModels(selectedFile) {
   return sync;
 }
 
-// 切换写入目标：旧目标先摘掉自己的条目（否则两处都会指向这个本机转发口，
-// 关掉 OC Ferry 后留下两份死配置），再持久化选择、立刻把当前勾选写进新目标。
+// 切换写入目标：现在是可多选的开关。关掉一个目标时只摘掉它自己的条目，
+// 其余目标的配置原样留着，客人换客户端不用重新导入；打开时立刻把当前勾选写进去。
 async function setTarget(next) {
   if (!TARGETS.includes(next)) throw new Error('无效的写入目标');
   if (stopping || probing || refreshing || configSearch || state.phase !== 'ready') throw new Error('请等待读取和检测完成');
-  if (state.target === next) return { target: next, changed: false, count: 0 };
+  const current = state.targets || [];
+  const { targets, turningOn } = toggleTarget(current, next);
   dshProfiles = await listDshProfiles(dshHome);
   hermesPresent = await fs.stat(hermesFile).then(stat => stat.isFile(), () => false);
-  if (next === 'dsh' && !dshProfiles.length) throw new Error('未检测到 DSH 配置；请先启动一次 DeepSeek Harness（~/.dsh/profiles）');
-  if (next === 'hermes' && !hermesPresent) throw new Error(`未检测到 Hermes 配置；请先运行一次 Hermes（${hermesFile}）`);
-  // 等排队中的自动写入落完再清理：否则一次轮末同步可能在切换后又写回旧目标。
+  if (turningOn) {
+    if (next === 'dsh' && !dshProfiles.length) throw new Error('未检测到 DSH 配置；请先启动一次 DeepSeek Harness（~/.dsh/profiles）');
+    if (next === 'hermes' && !hermesPresent) throw new Error(`未检测到 Hermes 配置；请先运行一次 Hermes（${hermesFile}）`);
+  }
+  // 等排队中的自动写入落完再清理：否则一次轮末同步可能在切换后又写回刚关掉的目标。
   await syncWrites;
-  const previous = state.target || 'workbuddy';
   // FERRY_NO_SYNC=1 的语义是「完全不写客户端配置」，切换目标时的清理也必须让路，
   // 否则想只看看界面就会把旧目标里的条目真删掉。
-  if (process.env.FERRY_NO_SYNC !== '1') {
-    try {
-      if (previous === 'dsh' && dshProfiles.length) await syncDshProvider(dshProfiles, [], endpoint, key, { allowEmpty: true });
-      else if (previous === 'hermes' && hermesPresent) await syncHermesProvider(hermesFile, [], endpoint, key, { allowEmpty: true });
-      else if (previous === 'workbuddy' && modelsFile) await writePublished('workbuddy', []);
-    } catch (error) { throw new Error('清理原写入目标失败：' + error.message); }
+  if (turningOn === false && process.env.FERRY_NO_SYNC !== '1') {
+    try { await writePublished(next, []); }
+    catch (error) { throw new Error('清理目标失败：' + error.message); }
   }
-  const updated = { ...settings, target: next };
+  const updated = { ...settings, target: next, targets };
   await atomicWrite(settingsFile, JSON.stringify(updated));
   settings = updated;
-  update({ target: next, dsh: dshAttachment(), hermes: hermesInfo() });
+  update({ target: next, targets, dsh: dshAttachment(), hermes: hermesInfo() });
   const sync = await syncPublished();
   if (sync.error) throw new Error(sync.error);
-  return { ...sync, target: next };
+  return { ...sync, target: next, targets };
 }
 
 async function shutdown(code = 0, options = {}) {
@@ -518,6 +528,8 @@ async function shutdown(code = 0, options = {}) {
     if (typeof value.changed !== 'boolean') return false;
     if (!Number.isInteger(value.count) || value.count < 0) return false;
     if (Object.prototype.hasOwnProperty.call(value, 'backup') && typeof value.backup !== 'string') return false;
+    if (Array.isArray(value.targets) && !value.targets.every(t => TARGETS.includes(t))) return false;
+    if (Array.isArray(value.results) && value.results.some(hasErrorField)) return false;
     if (value.target === 'dsh' && !Array.isArray(value.profiles)) return false;
     if (value.target !== undefined && !TARGETS.includes(value.target)) return false;
     return true;

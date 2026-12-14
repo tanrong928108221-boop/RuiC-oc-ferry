@@ -10,6 +10,41 @@ import { parseJson } from './json.js';
 // 用户手动配的模型一条都不动——退出清理也靠它来区分"哪些是我放的"。
 export const OWNER = 'oc-ferry-v1';
 export const OWNER_FIELD = 'ocFerryOwner';
+
+// 写入目标集合：三个目标可以同时启用。旧版只存一个 target 字符串，
+// 升级后按数组读；空集合表示「暂时不写入任何客户端」。
+export const TARGETS = ['workbuddy', 'dsh', 'hermes'];
+export function normalizeTargets(config) {
+  if (Array.isArray(config?.targets)) {
+    const valid = [...new Set(config.targets)].filter(t => TARGETS.includes(t));
+    // 显式空数组 = 用户主动全关，保留；有一堆值却全是非法值 = 配置坏了，退回默认。
+    if (!valid.length && config.targets.length) return ['workbuddy'];
+    return valid;
+  }
+  return TARGETS.includes(config?.target) ? [config.target] : ['workbuddy'];
+}
+// 点一个目标时：已在集合里就关掉，不在就加上。返回 { targets, turningOn }。
+export function toggleTarget(current, name) {
+  if (!TARGETS.includes(name)) throw new Error('无效的写入目标');
+  const active = normalizeTargets({ targets: current });
+  return active.includes(name)
+    ? { targets: active.filter(t => t !== name), turningOn: false }
+    : { targets: [...active, name], turningOn: true };
+}
+
+// 把多个目标的写入结果合成一条对外状态。
+// count 取各目标实际写入数的最大值，不能用「勾选的模型数」冒充——
+// id 冲突时 WorkBuddy 会跳过条目，实际写入数会比勾选数少。
+export function aggregateSyncResults(results, targets) {
+  const failed = results.find(r => r.error);
+  if (failed) return { ...failed, results, targets };
+  return {
+    changed: results.some(r => r.changed === true),
+    count: results.reduce((max, r) => Math.max(max, r.count || 0), 0),
+    results, targets,
+  };
+}
+
 // 早期版本把标记写在另一个字段名下。读取时一并认（值必须是本产品自己的标记），
 // 这样旧条目会在下一次写入时自动换成新字段，用户不需要做任何事。
 const LEGACY_OWNER_FIELDS = ['buddyBridgeOwner'];

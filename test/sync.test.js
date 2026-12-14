@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { mergeModels, syncModels, atomicWrite, OWNER, OWNER_FIELD, isOwnedEntry } from '../src/sync.js';
+import { mergeModels, syncModels, atomicWrite, OWNER, OWNER_FIELD, isOwnedEntry, normalizeTargets, toggleTarget, aggregateSyncResults } from '../src/sync.js';
 import { validateModelsFile, resolveModelsFile } from '../src/workbuddy-config.js';
 
 const clientModel = (name, extra = {}) => ({ id: `opencode/${name}`, name, images: false, toolcall: true, reasoning: true, variants: {}, ...extra });
@@ -120,4 +120,53 @@ test('原子写会把内容落进目标文件，临时文件不残留', async ()
   assert.equal(await fs.readFile(file, 'utf8'), '{"a":1}');
   assert.deepEqual((await fs.readdir(dir)).filter(n => n.includes('.tmp')), []);
   await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('多目标：旧的单 target 配置平滑升级成数组', () => {
+  assert.deepEqual(normalizeTargets({ target: 'hermes' }), ['hermes']);
+  assert.deepEqual(normalizeTargets({ target: 'workbuddy' }), ['workbuddy']);
+  assert.deepEqual(normalizeTargets({}), ['workbuddy']);
+  assert.deepEqual(normalizeTargets({ target: 'dsh', targets: ['workbuddy', 'hermes'] }), ['workbuddy', 'hermes']);
+  // 非法值与重复项不能混进集合；全非法时退回默认目标，而不是空白。
+  assert.deepEqual(normalizeTargets({ targets: ['hermes', 'hermes', 'bogus', 42] }), ['hermes']);
+  assert.deepEqual(normalizeTargets({ targets: ['bogus'] }), ['workbuddy']);
+  assert.deepEqual(normalizeTargets({ targets: [] }), []);
+});
+
+test('多目标：点一个目标只是开关，其余目标一个都不动', () => {
+  assert.deepEqual(toggleTarget(['workbuddy'], 'dsh'), { targets: ['workbuddy', 'dsh'], turningOn: true });
+  assert.deepEqual(toggleTarget(['workbuddy', 'dsh'], 'hermes'), { targets: ['workbuddy', 'dsh', 'hermes'], turningOn: true });
+  // 关掉中间那个，WorkBuddy 与 Hermes 仍然留着——这是「随时切换」的关键。
+  assert.deepEqual(toggleTarget(['workbuddy', 'dsh', 'hermes'], 'dsh'), { targets: ['workbuddy', 'hermes'], turningOn: false });
+  assert.deepEqual(toggleTarget(['workbuddy', 'dsh', 'hermes'], 'workbuddy'), { targets: ['dsh', 'hermes'], turningOn: false });
+  // 全部关掉是允许的，等价于「暂时不写入任何客户端」。
+  assert.deepEqual(toggleTarget(['hermes'], 'hermes'), { targets: [], turningOn: false });
+  assert.throws(() => toggleTarget(['workbuddy'], 'bogus'), /无效的写入目标/);
+});
+
+test('多目标结果聚合：写入数取实际值，一个失败不吞掉其余结果', () => {
+  const targets = ['workbuddy', 'dsh', 'hermes'];
+  // 勾选 5 个但 WorkBuddy 因 id 冲突只写进 3 个——对外只能报 3，不能报 5。
+  const results = [
+    { changed: true, count: 3, target: 'workbuddy' },
+    { changed: true, count: 5, target: 'dsh' },
+    { changed: false, count: 5, target: 'hermes' },
+  ];
+  const merged = aggregateSyncResults(results, targets);
+  assert.equal(merged.count, 5);
+  assert.equal(merged.changed, true);
+  assert.deepEqual(merged.targets, targets);
+  assert.deepEqual(merged.results, results);
+
+  // 全部没变化时不能报 changed。
+  assert.equal(aggregateSyncResults([{ changed: false, count: 4 }, { changed: false, count: 4 }], ['dsh', 'hermes']).changed, false);
+  // 有一个失败就对外报失败，但 results 里保留每个目标的原始结果供排查。
+  const failed = aggregateSyncResults([
+    { changed: true, count: 2 }, { error: '配置被占用', target: 'hermes' },
+  ], ['workbuddy', 'hermes']);
+  assert.equal(failed.error, '配置被占用');
+  assert.equal(failed.target, 'hermes');
+  assert.equal(failed.results.length, 2);
+  // 全关时不该凭空报出写入数。
+  assert.deepEqual(aggregateSyncResults([], []), { changed: false, count: 0, results: [], targets: [] });
 });
